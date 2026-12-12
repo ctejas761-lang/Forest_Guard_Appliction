@@ -560,7 +560,7 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/":
+        if parsed.path in {"/", "/index_2.html"}:
             self.path = "/index.html"
             return super().do_GET()
 
@@ -773,7 +773,7 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
         self.wfile.write(response_body)
 
     def translate_path(self, path):
-        if path == "/":
+        if path in {"/", "/index_2.html"}:
             return str(ROOT_DIR / "index.html")
         return super().translate_path(path)
 

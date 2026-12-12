@@ -2,6 +2,7 @@
   "version": 2,
   "rewrites": [
     { "source": "/", "destination": "/index.html" },
+    { "source": "/index_2.html", "destination": "/index.html" },
     { "source": "/User%20login%20datasheet/:path*", "destination": "/404" },
     { "source": "/User login datasheet/:path*", "destination": "/404" },
     { "source": "/data/users_auth.db", "destination": "/404" },

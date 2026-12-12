@@ -3,7 +3,7 @@
   "name": "Central Chanda Forest Map",
   "short_name": "Chanda Forest",
   "description": "Central Chanda Forest Department boundary map.",
-  "start_url": "./index_2.html",
+  "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "background_color": "#1a5e35",
