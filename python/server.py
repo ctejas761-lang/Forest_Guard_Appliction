@@ -1,21 +1,30 @@
 from http.server import SimpleHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, urlencode
+from urllib.request import Request as UrlRequest, urlopen
 from pathlib import Path
 import base64
+import csv
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import sqlite3
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-PORT = 3000
-USERS_FILE = ROOT_DIR / "data" / "users.json"
+PORT = int(os.environ.get("PORT", "3000"))
+DATASHEET_DIR = ROOT_DIR / "User login datasheet"
+AUTH_DB_FILE = ROOT_DIR / "data" / "users_auth.db"
 AUTH_SECRET_FILE = ROOT_DIR / "data" / ".auth_secret"
-USER_STORE_LOCK = threading.Lock()
-TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days for field offline continuity
+DB_LOCK = threading.Lock()
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days for offline field continuity
+OTP_TTL_SECONDS = 300  # 5 minutes
+OTP_MAX_ATTEMPTS = 5
 
 ALLOWED_GEOJSON_FILES = {
     "data/boundaries/Division_outer.geojson",
@@ -52,7 +61,7 @@ ALLOWED_GEOJSON_FILES = {
     "data/boundaries/SCL.geojson",
     "data/boundaries/OTPL.geojson",
 }
-HIDDEN_FILES = {"server.py", "package.json", "package-lock.json", "data/users.json", "data/.auth_secret"}
+HIDDEN_FILES = {"server.py", "package.json", "package-lock.json", "data/users.json", "data/.auth_secret", "data/users_auth.db"}
 
 
 def _get_auth_secret() -> bytes:
@@ -66,22 +75,27 @@ def _get_auth_secret() -> bytes:
     return secret
 
 
-def _hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+def _hash_otp(otp: str, salt_hex: str | None = None) -> tuple[str, str]:
     salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120000)
+    digest = hashlib.pbkdf2_hmac("sha256", otp.encode("utf-8"), salt, 40000)
     return salt.hex(), digest.hex()
 
 
-def _verify_password(password: str, salt_hex: str, expected_hash_hex: str) -> bool:
-    _, computed_hex = _hash_password(password, salt_hex)
+def _verify_otp_hash(otp: str, salt_hex: str, expected_hash_hex: str) -> bool:
+    _, computed_hex = _hash_otp(otp, salt_hex)
     return hmac.compare_digest(computed_hex, expected_hash_hex)
 
 
 def _create_token(user: dict) -> str:
     payload = {
-        "sub": user["username"],
-        "name": user.get("fullName", user["username"]),
+        "sub": user["mobile"],
+        "mobile": user["mobile"],
+        "name": user.get("fullName", user["mobile"]),
         "designation": user.get("designation", "Forest Guard"),
+        "division": user.get("division", ""),
+        "range": user.get("range", ""),
+        "round": user.get("round", ""),
+        "beat": user.get("beat", ""),
         "exp": int(time.time()) + TOKEN_TTL_SECONDS,
     }
     payload_b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
@@ -108,24 +122,358 @@ def _verify_token(token: str) -> dict | None:
         return None
 
 
-def _load_users() -> dict:
-    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if not USERS_FILE.exists():
-        return {}
-    try:
-        with USERS_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def _normalize_mobile(raw) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    # Handle Excel float representation like 9876543210.0 or 9.87654321e+09
+    if re.fullmatch(r"\d+(\.\d+)?([eE][+-]?\d+)?", text):
+        try:
+            text = str(int(round(float(text))))
+        except Exception:
+            pass
+    digits = re.sub(r"\D", "", text)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    elif len(digits) > 10 and digits.startswith("91"):
+        digits = digits[-10:]
+    return digits
 
 
-def _save_users(users: dict) -> None:
-    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = USERS_FILE.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(users, f, indent=2)
-    tmp_path.replace(USERS_FILE)
+def _col_ref_to_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _read_xlsx_rows(file_path: Path) -> list[dict]:
+    rows_matrix: list[list[str]] = []
+    with zipfile.ZipFile(file_path, "r") as zf:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.iter():
+                if si.tag.endswith("}si") or si.tag == "si":
+                    parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                    shared_strings.append("".join(parts))
+
+        sheet_names = sorted(
+            n for n in zf.namelist()
+            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        )
+        if not sheet_names:
+            return []
+
+        ws_root = ET.fromstring(zf.read(sheet_names[0]))
+        for row_el in ws_root.iter():
+            if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                continue
+            row_vals: dict[int, str] = {}
+            max_col = -1
+            for cell in row_el:
+                if not (cell.tag.endswith("}c") or cell.tag == "c"):
+                    continue
+                ref = cell.attrib.get("r", "")
+                col_idx = _col_ref_to_index(ref) if ref else (max_col + 1)
+                max_col = max(max_col, col_idx)
+                cell_type = cell.attrib.get("t", "")
+                val_text = ""
+
+                if cell_type == "inlineStr":
+                    val_text = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}t") or t.tag == "t")
+                else:
+                    v_el = next((c for c in cell if c.tag.endswith("}v") or c.tag == "v"), None)
+                    raw_val = v_el.text if v_el is not None and v_el.text is not None else ""
+                    if cell_type == "s" and raw_val.isdigit():
+                        s_idx = int(raw_val)
+                        val_text = shared_strings[s_idx] if s_idx < len(shared_strings) else ""
+                    else:
+                        val_text = raw_val
+                row_vals[col_idx] = str(val_text).strip()
+
+            if row_vals:
+                row_list = [row_vals.get(i, "") for i in range(max_col + 1)]
+                if any(cell != "" for cell in row_list):
+                    rows_matrix.append(row_list)
+
+    if len(rows_matrix) < 2:
+        return []
+    headers = [str(h or "").strip() for h in rows_matrix[0]]
+    records = []
+    for raw_row in rows_matrix[1:]:
+        rec = {}
+        for i, header in enumerate(headers):
+            if header:
+                rec[header] = raw_row[i] if i < len(raw_row) else ""
+        records.append(rec)
+    return records
+
+
+def _read_csv_rows(file_path: Path) -> list[dict]:
+    with file_path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        return [dict(row) for row in reader]
+
+
+def _read_json_rows(file_path: Path) -> list[dict]:
+    with file_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        if isinstance(data.get("users"), list):
+            return [item for item in data["users"] if isinstance(item, dict)]
+        return [dict(v, mobile=k) if isinstance(v, dict) else {"mobile": k} for k, v in data.items()]
+    return []
+
+
+def _extract_field(norm_row: dict[str, str], candidates: tuple[str, ...]) -> str:
+    for cand in candidates:
+        for key, val in norm_row.items():
+            if key == cand or cand in key:
+                if str(val).strip():
+                    return str(val).strip()
+    return ""
+
+
+def _ensure_datasheet_dir_ready() -> None:
+    DATASHEET_DIR.mkdir(parents=True, exist_ok=True)
+    supported = [
+        p for p in DATASHEET_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in {".csv", ".xlsx", ".json"}
+    ]
+    if not supported:
+        starter = DATASHEET_DIR / "authorized_users.csv"
+        with starter.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Mobile", "Name", "Designation", "Division", "Range", "Round", "Beat", "Status"])
+
+
+def _get_db_connection() -> sqlite3.Connection:
+    AUTH_DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(AUTH_DB_FILE))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _init_db() -> None:
+    with DB_LOCK:
+        with _get_db_connection() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS authorized_users (
+                    mobile TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    designation TEXT NOT NULL DEFAULT 'Forest Guard',
+                    division TEXT NOT NULL DEFAULT '',
+                    range_name TEXT NOT NULL DEFAULT '',
+                    round_name TEXT NOT NULL DEFAULT '',
+                    beat_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    source_file TEXT NOT NULL DEFAULT '',
+                    synced_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS otp_requests (
+                    mobile TEXT PRIMARY KEY,
+                    otp_hash TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS login_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mobile TEXT NOT NULL,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    event_time INTEGER NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+
+def sync_datasheet_to_db() -> int:
+    _ensure_datasheet_dir_ready()
+    _init_db()
+
+    parsed_users: dict[str, dict] = {}
+    sheet_files = sorted(
+        (p for p in DATASHEET_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".xlsx", ".json"}),
+        key=lambda p: p.name.lower(),
+    )
+
+    for sheet_path in sheet_files:
+        try:
+            ext = sheet_path.suffix.lower()
+            if ext == ".csv":
+                rows = _read_csv_rows(sheet_path)
+            elif ext == ".xlsx":
+                rows = _read_xlsx_rows(sheet_path)
+            else:
+                rows = _read_json_rows(sheet_path)
+        except Exception as exc:
+            print(f"[Auth Datasheet] Skipping {sheet_path.name}: {exc}")
+            continue
+
+        for raw_row in rows:
+            norm_row = {re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_"): str(v or "").strip() for k, v in raw_row.items() if k is not None}
+            raw_mobile = _extract_field(norm_row, ("mobile", "mobile_number", "mobile_no", "phone", "phone_number", "contact", "whatsapp", "mob", "cell", "number"))
+            mobile = _normalize_mobile(raw_mobile)
+            if len(mobile) < 10:
+                continue
+
+            full_name = _extract_field(norm_row, ("full_name", "fullname", "guard_name", "employee_name", "user_name", "name")) or f"Guard {mobile[-4:]}"
+            designation = _extract_field(norm_row, ("designation", "role", "post", "rank")) or "Forest Guard"
+            division = _extract_field(norm_row, ("division", "div"))
+            range_name = _extract_field(norm_row, ("range", "range_name"))
+            round_name = _extract_field(norm_row, ("round", "round_name"))
+            beat_name = _extract_field(norm_row, ("beat", "beat_name"))
+            status = (_extract_field(norm_row, ("status", "active", "permission", "allowed", "enabled")) or "active").lower()
+
+            parsed_users[mobile] = {
+                "mobile": mobile,
+                "full_name": full_name[:80],
+                "designation": designation[:80],
+                "division": division[:80],
+                "range_name": range_name[:80],
+                "round_name": round_name[:80],
+                "beat_name": beat_name[:80],
+                "status": status[:30],
+                "source_file": sheet_path.name,
+            }
+
+    now_ts = int(time.time())
+    with DB_LOCK:
+        with _get_db_connection() as conn:
+            # Replace sheet-synced users so removals from datasheet take effect immediately
+            conn.execute("DELETE FROM authorized_users WHERE source_file != 'manual_db'")
+            for u in parsed_users.values():
+                conn.execute(
+                    """
+                    INSERT INTO authorized_users (
+                        mobile, full_name, designation, division, range_name, round_name, beat_name, status, source_file, synced_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(mobile) DO UPDATE SET
+                        full_name = excluded.full_name,
+                        designation = excluded.designation,
+                        division = excluded.division,
+                        range_name = excluded.range_name,
+                        round_name = excluded.round_name,
+                        beat_name = excluded.beat_name,
+                        status = excluded.status,
+                        source_file = excluded.source_file,
+                        synced_at = excluded.synced_at
+                    """,
+                    (
+                        u["mobile"],
+                        u["full_name"],
+                        u["designation"],
+                        u["division"],
+                        u["range_name"],
+                        u["round_name"],
+                        u["beat_name"],
+                        u["status"],
+                        u["source_file"],
+                        now_ts,
+                    ),
+                )
+            conn.commit()
+    return len(parsed_users)
+
+
+def _find_authorized_user(mobile: str) -> dict | None:
+    sync_datasheet_to_db()
+    with DB_LOCK:
+        with _get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM authorized_users WHERE mobile = ?", (mobile,)).fetchone()
+            if not row:
+                return None
+            return {
+                "mobile": row["mobile"],
+                "fullName": row["full_name"],
+                "designation": row["designation"],
+                "division": row["division"],
+                "range": row["range_name"],
+                "round": row["round_name"],
+                "beat": row["beat_name"],
+                "status": row["status"],
+                "sourceFile": row["source_file"],
+            }
+
+
+def _is_user_active(user: dict) -> bool:
+    status = str(user.get("status", "active")).strip().lower()
+    return status not in {"inactive", "disabled", "blocked", "no", "false", "0", "revoked"}
+
+
+def _deliver_otp_sms(mobile: str, otp: str, user: dict) -> tuple[str, str | None]:
+    provider = os.environ.get("OTP_SMS_PROVIDER", "").strip().lower()
+    message = f"Your Central Chanda Forest GIS login OTP is {otp}. Valid for 5 minutes."
+
+    if provider == "fast2sms" and os.environ.get("FAST2SMS_API_KEY"):
+        req = UrlRequest(
+            "https://www.fast2sms.com/dev/bulkV2",
+            data=json.dumps({
+                "route": "otp",
+                "variables_values": otp,
+                "numbers": mobile,
+            }).encode("utf-8"),
+            headers={
+                "authorization": os.environ["FAST2SMS_API_KEY"],
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=8) as resp:
+            if resp.status < 300:
+                return "sms", None
+
+    if provider == "twilio" and os.environ.get("TWILIO_ACCOUNT_SID") and os.environ.get("TWILIO_AUTH_TOKEN") and os.environ.get("TWILIO_FROM_NUMBER"):
+        sid = os.environ["TWILIO_ACCOUNT_SID"]
+        token = os.environ["TWILIO_AUTH_TOKEN"]
+        from_num = os.environ["TWILIO_FROM_NUMBER"]
+        to_num = mobile if mobile.startswith("+") else f"+91{mobile}"
+        auth_b64 = base64.b64encode(f"{sid}:{token}".encode("utf-8")).decode("ascii")
+        body = urlencode({"To": to_num, "From": from_num, "Body": message}).encode("utf-8")
+        req = UrlRequest(
+            f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+            data=body,
+            headers={"Authorization": f"Basic {auth_b64}"},
+            method="POST",
+        )
+        with urlopen(req, timeout=8) as resp:
+            if resp.status < 300:
+                return "sms", None
+
+    if provider == "webhook" and os.environ.get("OTP_WEBHOOK_URL"):
+        req = UrlRequest(
+            os.environ["OTP_WEBHOOK_URL"],
+            data=json.dumps({"mobile": mobile, "otp": otp, "message": message, "user": user}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=8) as resp:
+            if resp.status < 300:
+                return "sms", None
+
+    # Local / Demo mode when no SMS API provider is configured
+    print(f"[OTP DEMO MODE] Authorized user {user.get('fullName')} ({mobile}) -> OTP: {otp}")
+    return "demo", otp
 
 
 class ApiRequestHandler(SimpleHTTPRequestHandler):
@@ -172,12 +520,14 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/auth/me":
             return self.handle_auth_me()
 
-        normalized_path = parsed.path.lstrip("/")
+        normalized_path = unquote(parsed.path).lstrip("/")
+        lower_path = normalized_path.lower()
         if (
             normalized_path in HIDDEN_FILES
-            or normalized_path.startswith("data/users")
-            or normalized_path.startswith("data/.")
-            or normalized_path.endswith((".geojson", ".py"))
+            or lower_path.startswith("user login datasheet")
+            or lower_path.startswith("data/users")
+            or lower_path.startswith("data/.")
+            or lower_path.endswith((".geojson", ".py", ".db", ".sqlite", ".csv", ".xlsx", ".xls"))
         ):
             self.send_error(404, "Not found")
             return
@@ -186,77 +536,129 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/api/auth/login":
-            return self.handle_auth_login()
-        if parsed.path == "/api/auth/register":
-            return self.handle_auth_register()
+        if parsed.path == "/api/auth/send-otp":
+            return self.handle_send_otp()
+        if parsed.path == "/api/auth/verify-otp":
+            return self.handle_verify_otp()
         self._send_json(404, {"error": "Endpoint not found"})
 
-    def handle_auth_register(self):
+    def handle_send_otp(self):
         body = self._read_json_body()
         if not body:
-            return self._send_json(400, {"error": "Invalid JSON body"})
+            return self._send_json(400, {"error": "Invalid JSON body."})
 
-        username = str(body.get("username", "")).strip().lower()
-        password = str(body.get("password", ""))
-        full_name = str(body.get("fullName", "")).strip() or username
-        designation = str(body.get("designation", "")).strip() or "Forest Guard"
+        mobile = _normalize_mobile(body.get("mobile", ""))
+        if len(mobile) < 10:
+            return self._send_json(400, {"error": "Enter a valid 10-digit mobile number."})
 
-        if len(username) < 2 or len(username) > 40:
-            return self._send_json(400, {"error": "Guard ID / username must be 2-40 characters."})
-        if len(password) < 4:
-            return self._send_json(400, {"error": "Password / PIN must be at least 4 characters."})
+        user = _find_authorized_user(mobile)
+        if not user:
+            return self._send_json(403, {
+                "error": "This mobile number is not in the authorized User Login Datasheet. Only permitted mobile numbers can login."
+            })
 
-        with USER_STORE_LOCK:
-            users = _load_users()
-            if username in users:
-                return self._send_json(409, {"error": "This Guard ID is already registered. Please sign in."})
-            salt_hex, hash_hex = _hash_password(password)
-            user_record = {
-                "username": username,
-                "fullName": full_name[:80],
-                "designation": designation[:80],
-                "salt": salt_hex,
-                "passwordHash": hash_hex,
-                "createdAt": int(time.time()),
-            }
-            users[username] = user_record
-            _save_users(users)
+        if not _is_user_active(user):
+            return self._send_json(403, {
+                "error": "Access for this mobile number is currently inactive. Contact administrator."
+            })
 
-        token = _create_token(user_record)
-        return self._send_json(201, {
-            "token": token,
-            "user": {
-                "username": user_record["username"],
-                "fullName": user_record["fullName"],
-                "designation": user_record["designation"],
-            },
-        })
+        otp = str(secrets.randbelow(900000) + 100000)
+        salt_hex, otp_hash = _hash_otp(otp)
+        now_ts = int(time.time())
 
-    def handle_auth_login(self):
+        with DB_LOCK:
+            with _get_db_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO otp_requests (mobile, otp_hash, salt, expires_at, attempts, created_at)
+                    VALUES (?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(mobile) DO UPDATE SET
+                        otp_hash = excluded.otp_hash,
+                        salt = excluded.salt,
+                        expires_at = excluded.expires_at,
+                        attempts = 0,
+                        created_at = excluded.created_at
+                    """,
+                    (mobile, otp_hash, salt_hex, now_ts + OTP_TTL_SECONDS, now_ts),
+                )
+                conn.commit()
+
+        try:
+            delivery_mode, demo_otp = _deliver_otp_sms(mobile, otp, user)
+        except Exception as exc:
+            return self._send_json(502, {"error": f"Failed to send OTP SMS: {exc}"})
+
+        resp_payload = {
+            "ok": True,
+            "mobile": mobile,
+            "maskedMobile": ("*" * max(0, len(mobile) - 4)) + mobile[-4:],
+            "fullName": user["fullName"],
+            "expiresInSeconds": OTP_TTL_SECONDS,
+            "deliveryMode": delivery_mode,
+        }
+        if demo_otp is not None:
+            resp_payload["demoOtp"] = demo_otp
+        return self._send_json(200, resp_payload)
+
+    def handle_verify_otp(self):
         body = self._read_json_body()
         if not body:
-            return self._send_json(400, {"error": "Invalid JSON body"})
+            return self._send_json(400, {"error": "Invalid JSON body."})
 
-        username = str(body.get("username", "")).strip().lower()
-        password = str(body.get("password", ""))
-        if not username or not password:
-            return self._send_json(400, {"error": "Guard ID and password are required."})
+        mobile = _normalize_mobile(body.get("mobile", ""))
+        otp = re.sub(r"\D", "", str(body.get("otp", "")).strip())
+        if len(mobile) < 10 or len(otp) != 6:
+            return self._send_json(400, {"error": "Enter your 10-digit mobile number and 6-digit OTP."})
 
-        with USER_STORE_LOCK:
-            users = _load_users()
-            user_record = users.get(username)
+        user = _find_authorized_user(mobile)
+        if not user or not _is_user_active(user):
+            return self._send_json(403, {"error": "Mobile number is not authorized in the datasheet."})
 
-        if not user_record or not _verify_password(password, user_record["salt"], user_record["passwordHash"]):
-            return self._send_json(401, {"error": "Invalid Guard ID or password."})
+        now_ts = int(time.time())
+        with DB_LOCK:
+            with _get_db_connection() as conn:
+                otp_row = conn.execute("SELECT * FROM otp_requests WHERE mobile = ?", (mobile,)).fetchone()
+                if not otp_row:
+                    return self._send_json(400, {"error": "No active OTP found. Tap Send OTP first."})
 
-        token = _create_token(user_record)
+                if otp_row["expires_at"] < now_ts:
+                    conn.execute("DELETE FROM otp_requests WHERE mobile = ?", (mobile,))
+                    conn.commit()
+                    return self._send_json(401, {"error": "OTP expired. Please request a new OTP."})
+
+                if otp_row["attempts"] >= OTP_MAX_ATTEMPTS:
+                    conn.execute("DELETE FROM otp_requests WHERE mobile = ?", (mobile,))
+                    conn.commit()
+                    return self._send_json(429, {"error": "Too many wrong OTP attempts. Request a new OTP."})
+
+                if not _verify_otp_hash(otp, otp_row["salt"], otp_row["otp_hash"]):
+                    conn.execute("UPDATE otp_requests SET attempts = attempts + 1 WHERE mobile = ?", (mobile,))
+                    conn.execute(
+                        "INSERT INTO login_logs (mobile, full_name, status, event_time) VALUES (?, ?, 'failed_otp', ?)",
+                        (mobile, user["fullName"], now_ts),
+                    )
+                    conn.commit()
+                    return self._send_json(401, {"error": "Incorrect OTP. Please try again."})
+
+                conn.execute("DELETE FROM otp_requests WHERE mobile = ?", (mobile,))
+                conn.execute(
+                    "INSERT INTO login_logs (mobile, full_name, status, event_time) VALUES (?, ?, 'success', ?)",
+                    (mobile, user["fullName"], now_ts),
+                )
+                conn.commit()
+
+        token = _create_token(user)
         return self._send_json(200, {
             "token": token,
             "user": {
-                "username": user_record["username"],
-                "fullName": user_record["fullName"],
-                "designation": user_record["designation"],
+                "mobile": user["mobile"],
+                "username": user["mobile"],
+                "fullName": user["fullName"],
+                "designation": user["designation"],
+                "division": user.get("division", ""),
+                "range": user.get("range", ""),
+                "round": user.get("round", ""),
+                "beat": user.get("beat", ""),
             },
         })
 
@@ -266,11 +668,22 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
         payload = _verify_token(token)
         if not payload:
             return self._send_json(401, {"error": "Unauthorized"})
+
+        # Re-check datasheet/database permission when online
+        user = _find_authorized_user(payload.get("mobile", payload["sub"]))
+        if not user or not _is_user_active(user):
+            return self._send_json(401, {"error": "Mobile number permission revoked in datasheet."})
+
         return self._send_json(200, {
             "user": {
-                "username": payload["sub"],
-                "fullName": payload.get("name", payload["sub"]),
-                "designation": payload.get("designation", "Forest Guard"),
+                "mobile": user["mobile"],
+                "username": user["mobile"],
+                "fullName": user["fullName"],
+                "designation": user["designation"],
+                "division": user.get("division", ""),
+                "range": user.get("range", ""),
+                "round": user.get("round", ""),
+                "beat": user.get("beat", ""),
             }
         })
 
@@ -291,7 +704,7 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
         try:
             with file_path.open("r", encoding="utf-8") as f:
                 payload = json.load(f)
-        except Exception as exc:
+        except Exception:
             self.send_error(500, "Failed to read GeoJSON file")
             return
 
@@ -309,11 +722,13 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
 
 
 def run(server_class=HTTPServer, handler_class=ApiRequestHandler):
+    count = sync_datasheet_to_db()
     server_address = ("", PORT)
     httpd = server_class(server_address, handler_class)
     print(f"Serving at http://localhost:{PORT}")
-    print("Open the page in a browser and use the API for GeoJSON data.")
+    print(f"Synced {count} authorized mobile number(s) from {DATASHEET_DIR} into {AUTH_DB_FILE}")
     httpd.serve_forever()
+
 
 if __name__ == "__main__":
     run()

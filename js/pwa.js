@@ -120,16 +120,23 @@ window.offlineSupportReady = Promise.resolve(false);
 
   function showInstallPrompt(force) {
     var modal = document.getElementById('pwaInstallBanner');
-    if (!modal || isStandaloneMode()) return;
-    if (!force && wasRecentlyDismissed()) return;
+    if (!modal || isStandaloneMode()) return false;
+    if (!force && wasRecentlyDismissed()) return false;
     updateInstallPromptUI();
     modal.classList.add('open');
+    if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
+      window.chandaAuth.setDeferredForInstall(true);
+    }
+    return true;
   }
 
   function hideInstallPrompt(remember) {
     var modal = document.getElementById('pwaInstallBanner');
     if (modal) modal.classList.remove('open');
     if (remember) markDismissed();
+    if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
+      window.chandaAuth.setDeferredForInstall(false);
+    }
   }
 
   async function triggerInstall() {
@@ -225,7 +232,7 @@ window.offlineSupportReady = Promise.resolve(false);
     updateInstallPromptUI();
     // Directly ask user to install when they open the shared link
     if (isMobileDevice() || hasInstallQueryParam()) {
-      showInstallPrompt(false);
+      showInstallPrompt(hasInstallQueryParam());
     }
   });
 
@@ -234,7 +241,7 @@ window.offlineSupportReady = Promise.resolve(false);
     hideInstallPrompt(true);
     updateHeaderInstallButton();
     if (typeof showToast === 'function') {
-      showToast('App installed! You can launch it from your home screen.', 'success', 4000);
+      showToast('App installed! Please login with your authorized mobile number.', 'success', 4000);
     }
   });
 
@@ -258,11 +265,12 @@ window.offlineSupportReady = Promise.resolve(false);
     if (headerShareBtn) headerShareBtn.addEventListener('click', shareAppLink);
     if (sidebarShareBtn) sidebarShareBtn.addEventListener('click', shareAppLink);
 
-    // On mobile or explicit ?install=1 link, ask directly after brief load
+    // Show install prompt FIRST when user opens the shared link (if not already installed)
     if (!isStandaloneMode() && (hasInstallQueryParam() || isMobileDevice())) {
-      setTimeout(function() {
-        showInstallPrompt(hasInstallQueryParam());
-      }, 900);
+      var opened = showInstallPrompt(hasInstallQueryParam());
+      if (!opened && window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
+        window.chandaAuth.setDeferredForInstall(false);
+      }
     }
   });
 

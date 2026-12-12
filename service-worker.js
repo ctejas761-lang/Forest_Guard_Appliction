@@ -1,7 +1,7 @@
 const CACHE_PREFIX = 'central-chanda-';
-const SHELL_CACHE = CACHE_PREFIX + 'shell-v2';
-const DATA_CACHE = CACHE_PREFIX + 'boundaries-v2';
-const VENDOR_CACHE = CACHE_PREFIX + 'vendor-v2';
+const SHELL_CACHE = CACHE_PREFIX + 'shell-v3';
+const DATA_CACHE = CACHE_PREFIX + 'boundaries-v3';
+const VENDOR_CACHE = CACHE_PREFIX + 'vendor-v3';
 const TILE_CACHE = CACHE_PREFIX + 'tiles-v1';
 const CACHE_NAMES = [SHELL_CACHE, DATA_CACHE, VENDOR_CACHE, TILE_CACHE];
 const MAX_TILE_CACHE_ENTRIES = 650;
@@ -251,8 +251,11 @@ self.addEventListener('fetch', event => {
 
   const url = new URL(request.url);
 
-  // Never cache authentication endpoints
-  if (url.origin === self.location.origin && url.pathname.startsWith('/api/auth/')) {
+  // Never cache authentication endpoints or user datasheet paths
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith('/api/auth/') || decodeURIComponent(url.pathname).toLowerCase().includes('user login datasheet'))
+  ) {
     return;
   }
 
