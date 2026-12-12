@@ -2,6 +2,22 @@ window.offlineSupportReady = Promise.resolve(false);
 
 (function() {
   var deferredInstallPrompt = null;
+  var serviceWorkerRegistration = null;
+  var controlledAtStartup = Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
+  var reloadingForWorkerUpdate = false;
+
+  function reloadAfterWorkerUpdate() {
+    if (!controlledAtStartup || reloadingForWorkerUpdate) return;
+    reloadingForWorkerUpdate = true;
+    window.location.reload();
+  }
+
+  function checkForServiceWorkerUpdate() {
+    if (!serviceWorkerRegistration || !navigator.onLine) return;
+    serviceWorkerRegistration.update().catch(function(error) {
+      console.error('Application update check failed.', error);
+    });
+  }
 
   function isStandaloneMode() {
     return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
@@ -159,8 +175,13 @@ window.offlineSupportReady = Promise.resolve(false);
   }
 
   if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('controllerchange', reloadAfterWorkerUpdate);
+    window.addEventListener('online', checkForServiceWorkerUpdate);
+    window.setInterval(checkForServiceWorkerUpdate, 30 * 60 * 1000);
+
     window.offlineSupportReady = navigator.serviceWorker.register('./service-worker.js').then(function(registration) {
-      try { registration.update(); } catch (e) { /* ignore */ }
+      serviceWorkerRegistration = registration;
+      checkForServiceWorkerUpdate();
       if (registration.active) return true;
       var worker = registration.installing || registration.waiting;
       if (!worker) return navigator.serviceWorker.ready.then(function() { return true; });

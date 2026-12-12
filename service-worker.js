@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'central-chanda-';
-const SHELL_CACHE = CACHE_PREFIX + 'shell-v5';
+const SHELL_CACHE = CACHE_PREFIX + 'shell-v6';
 const DATA_CACHE = CACHE_PREFIX + 'boundaries-v4';
 const VENDOR_CACHE = CACHE_PREFIX + 'vendor-v4';
 const TILE_CACHE = CACHE_PREFIX + 'tiles-v1';
@@ -114,7 +114,7 @@ async function cacheVendor(url) {
 }
 
 async function fetchBoundary(request, timeoutMs) {
-  let response = await fetchWithTimeout(request, timeoutMs);
+  let response = await fetchWithTimeout(new Request(request, { cache: 'no-cache' }), timeoutMs);
   if (response.status === 404) {
     const requestUrl = new URL(request.url);
     const scopePath = new URL(APP_BASE).pathname;

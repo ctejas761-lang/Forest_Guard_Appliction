@@ -121,10 +121,39 @@ function toggleUIPanel(panelId, isChecked) {
 /* ===============================
    MAP INITIALIZATION
    =============================== */
+var savedMapView = null;
+var mapViewStorageKey = 'cc_map_view_v1';
+try {
+  var savedMapViewRaw = sessionStorage.getItem(mapViewStorageKey);
+  if (savedMapViewRaw) {
+    var parsedMapView = JSON.parse(savedMapViewRaw);
+    if (parsedMapView && Number.isFinite(parsedMapView.lat) && Number.isFinite(parsedMapView.lng) &&
+        Number.isFinite(parsedMapView.zoom) && parsedMapView.lat >= -90 && parsedMapView.lat <= 90 &&
+        parsedMapView.lng >= -180 && parsedMapView.lng <= 180) {
+      savedMapView = parsedMapView;
+    }
+  }
+} catch (e) { /* use the default map view */ }
+
 var map = L.map('map', {
   zoomControl: false,
-  attributionControl: true
-}).setView([19.732932, 79.399750], 10);
+  attributionControl: true,
+  maxZoom: navigator.onLine ? 20 : 16
+}).setView(
+  savedMapView ? [savedMapView.lat, savedMapView.lng] : [19.732932, 79.399750],
+  navigator.onLine && savedMapView ? savedMapView.zoom : (!navigator.onLine ? 16 : 10)
+);
+
+map.on('moveend', function() {
+  try {
+    var center = map.getCenter();
+    sessionStorage.setItem(mapViewStorageKey, JSON.stringify({
+      lat: center.lat,
+      lng: center.lng,
+      zoom: map.getZoom()
+    }));
+  } catch (e) { /* map view persistence is optional */ }
+});
 
 var liveLocationWatchId = null;
 var liveLocationRefineWatchId = null;
@@ -1937,12 +1966,24 @@ var basemapLayers = {
   dark: darkMap
 };
 
-var currentBasemap = googleHybrid;
+var savedBasemap = 'googleHybrid';
+try {
+  var storedBasemap = localStorage.getItem('cc_map_basemap_v1');
+  if (storedBasemap && basemapLayers[storedBasemap]) savedBasemap = storedBasemap;
+} catch (e) { /* use the default basemap */ }
+
+var currentBasemap = basemapLayers[savedBasemap];
+if (currentBasemap !== googleHybrid) {
+  map.removeLayer(googleHybrid);
+  currentBasemap.addTo(map);
+}
 
 document.querySelectorAll('input[name="basemap"]').forEach(function(radio) {
+  radio.checked = radio.value === savedBasemap;
   radio.addEventListener('change', function() {
     var val = this.value;
     var selectedName = this.closest('.basemap-option').querySelector('.basemap-label').textContent.trim();
+    try { localStorage.setItem('cc_map_basemap_v1', val); } catch (e) { /* basemap persistence is optional */ }
     if (basemapLayers[val] && basemapLayers[val] !== currentBasemap) {
       map.removeLayer(currentBasemap);
       currentBasemap = basemapLayers[val];
@@ -2344,8 +2385,6 @@ function refreshOfflineStats() {
 
 function computeTileUrlsForViewport(tileLayer, maxTiles) {
   var bounds = map.getBounds();
-  var baseZoom = Math.max(10, Math.min(16, map.getZoom()));
-  var zoomLevels = [baseZoom, Math.min(17, baseZoom + 1)];
   var urls = [];
   var subdomains = (tileLayer.options && tileLayer.options.subdomains) || ['a', 'b', 'c'];
 
@@ -2355,8 +2394,7 @@ function computeTileUrlsForViewport(tileLayer, maxTiles) {
     return Math.floor((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2 * Math.pow(2, z));
   }
 
-  for (var zi = 0; zi < zoomLevels.length; zi++) {
-    var z = zoomLevels[zi];
+  for (var z = 10; z <= 16; z++) {
     var xMin = lng2tile(bounds.getWest(), z);
     var xMax = lng2tile(bounds.getEast(), z);
     var yMin = lat2tile(bounds.getNorth(), z);
@@ -2364,7 +2402,7 @@ function computeTileUrlsForViewport(tileLayer, maxTiles) {
 
     for (var x = xMin; x <= xMax; x++) {
       for (var y = yMin; y <= yMax; y++) {
-        if (urls.length >= maxTiles) return urls;
+        if (urls.length >= maxTiles) return null;
         var s = subdomains[(Math.abs(x + y)) % subdomains.length];
         var url = tileLayer._url
           ? L.Util.template(tileLayer._url, { s: s, x: x, y: y, z: z, r: '' })
@@ -2381,6 +2419,10 @@ function cacheCurrentAreaOffline() {
     showToast('Connect online briefly to download basemap tiles for this area.', 'warning', 4000);
     return;
   }
+  if (Math.round(map.getZoom()) !== 16) {
+    showToast('Zoom to level 16 and position the area you want to save, then tap Save Map Area Offline.', 'info', 5000);
+    return;
+  }
   if (!window.chandaPWA || !window.chandaPWA.cacheTileUrls) {
     showToast('Offline service worker is not active yet.', 'error');
     return;
@@ -2390,30 +2432,56 @@ function cacheCurrentAreaOffline() {
     btn.disabled = true;
     btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving tiles...';
   }
-  var urls = computeTileUrlsForViewport(currentBasemap || googleHybrid, 120);
+  function restoreSaveButton() {
+    if (!btn) return;
+    btn.disabled = false;
+    btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Save Map Area Offline (Zoom 16)';
+  }
+
+  var urls = computeTileUrlsForViewport(currentBasemap || googleHybrid, 650);
+  if (!urls) {
+    restoreSaveButton();
+    showToast('This area is too large to save at once. Zoom in closer and save smaller areas.', 'warning', 5000);
+    return;
+  }
   window.chandaPWA.cacheTileUrls(urls).then(function(res) {
-    if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Save Map Area Offline';
-    }
+    restoreSaveButton();
     if (!res) {
       showToast('Could not reach offline cache worker.', 'error');
       return;
     }
     refreshOfflineStats();
-    showToast('Saved ' + res.cachedNew + ' new map tiles (' + res.tileCount + ' total cached offline).', 'success', 4000);
+    if (res.failed) {
+      showToast('Saved ' + res.cachedNew + ' tiles; ' + res.failed + ' failed. Stay online and save again.', 'warning', 5000);
+    } else {
+      showToast('Saved ' + res.cachedNew + ' new map tiles (' + res.tileCount + ' total cached offline).', 'success', 4000);
+    }
+  }).catch(function(error) {
+    restoreSaveButton();
+    showToast('Could not save map tiles: ' + (error.message || error), 'error', 5000);
   });
 }
 
 (function wireUpEnhancedControls() {
+  var appWasOffline = !navigator.onLine;
   updateNetworkStatusUI();
   window.addEventListener('online', function() {
     updateNetworkStatusUI();
-    showToast('Connection restored (Online mode).', 'success', 3000);
+    map.setMaxZoom(20);
+    if (appWasOffline) {
+      appWasOffline = false;
+      showToast('Connection restored. Refreshing map information...', 'success', 3000);
+      window.setTimeout(function() { window.location.reload(); }, 750);
+    } else {
+      showToast('Connection restored (Online mode).', 'success', 3000);
+    }
   });
   window.addEventListener('offline', function() {
+    appWasOffline = true;
     updateNetworkStatusUI();
-    showToast('Offline mode active: cached boundaries, tiles, and GPS remain available.', 'warning', 5000);
+    map.setMaxZoom(16);
+    map.setZoom(16);
+    showToast('Offline mode: zoom is limited to level 16. Saved map tiles and downloaded boundaries are available.', 'warning', 5000);
   });
 
   var reportPanel = document.getElementById('locationReportPanel');

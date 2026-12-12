@@ -20,4 +20,7 @@
 
 From the project root, run `python server.py` and open `http://localhost:3000/`.
 For phone installation, deploy the site over HTTPS. The first online load caches
-the boundary data; basemap tiles still require an internet connection.
+the core boundary data. To use a basemap offline at zoom 16, go online, zoom to
+16, position the area, and tap **Save Map Area Offline**. Offline basemap tiles
+are limited to saved areas; the app refreshes map information when the connection
+returns.
