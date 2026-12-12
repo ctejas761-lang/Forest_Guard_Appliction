@@ -82,99 +82,78 @@
 <!-- ===================== MOBILE INSTALL PROMPT ===================== -->
 <div class="pwa-install-banner" id="pwaInstallBanner" role="dialog" aria-modal="true" aria-labelledby="pwaInstallTitle">
   <div class="pwa-install-card">
-    <button type="button" class="pwa-install-close" id="pwaInstallCloseBtn" aria-label="Dismiss install prompt">
-      <i class="fa-solid fa-xmark"></i>
-    </button>
     <div class="pwa-install-top">
       <img src="./assets/images/pwa-192.png" alt="Central Chanda App Icon" class="pwa-install-icon">
       <div>
-        <h3 id="pwaInstallTitle">Install Central Chanda Forest App</h3>
-        <p id="pwaInstallHint">Install on your phone for direct launch, live GPS accuracy reports, and offline forest maps.</p>
+        <h3 id="pwaInstallTitle">Central Chanda Forest App</h3>
+        <p id="pwaInstallHint">Install this application on your phone to continue to Authorized Mobile OTP Login.</p>
       </div>
     </div>
     <div class="pwa-ios-steps" id="pwaIosSteps" style="display:none;">
       <div><strong>1.</strong> Tap the <b>Share</b> button <i class="fa-solid fa-arrow-up-from-bracket"></i> in Safari.</div>
       <div><strong>2.</strong> Scroll down and tap <b>Add to Home Screen</b> <i class="fa-regular fa-square-plus"></i>.</div>
+      <div><strong>3.</strong> Open the installed app from your Home Screen to login.</div>
+    </div>
+    <div class="pwa-ios-steps" id="pwaManualSteps" style="display:none;">
+      <div><strong>1.</strong> Tap <b>Install App</b> below (or open browser menu <b>⋮</b>).</div>
+      <div><strong>2.</strong> Select <b>Install app</b> / <b>Add to Home screen</b>, then open the app icon to login.</div>
     </div>
     <div class="pwa-install-actions">
       <button type="button" class="pwa-btn-primary" id="pwaInstallNowBtn">
-        <i class="fa-solid fa-download"></i> Install App Now
-      </button>
-      <button type="button" class="pwa-btn-secondary" id="pwaInstallLaterBtn">
-        Continue in Browser
+        <i class="fa-solid fa-download"></i> Install App
       </button>
     </div>
   </div>
 </div>
 
 <!-- ===================== GUARD LOGIN OVERLAY ===================== -->
-<div class="auth-overlay open" id="authOverlay" role="dialog" aria-modal="true" aria-labelledby="authHeading">
+<div class="auth-overlay" id="authOverlay" role="dialog" aria-modal="true" aria-labelledby="authHeading">
   <div class="auth-card">
     <div class="auth-brand">
       <img src="assets/images/Maha_Logo.jpeg" alt="Maharashtra Forest Department">
       <div>
         <h2 id="authHeading">Central Chanda Forest GIS</h2>
-        <p>Forest Guard Online &amp; Offline Field Portal</p>
+        <p>Authorized Mobile OTP Login</p>
       </div>
     </div>
 
     <div class="auth-mode-hint" id="authModeHint">
-      <i class="fa-solid fa-wifi"></i> Online &amp; Offline login supported
-    </div>
-
-    <div class="auth-tabs">
-      <button type="button" class="auth-tab active" id="authTabLogin">Sign In</button>
-      <button type="button" class="auth-tab" id="authTabRegister">Register Guard</button>
+      <i class="fa-solid fa-shield-check"></i> Only mobile numbers registered in the datasheet can receive OTP &amp; login.
     </div>
 
     <div class="auth-feedback" id="authFeedback" style="display:none;"></div>
+    <div class="auth-demo-otp" id="authDemoOtpNotice" style="display:none;"></div>
 
-    <form class="auth-form" id="authLoginForm">
+    <form class="auth-form" id="authMobileForm">
       <div class="auth-field">
-        <label for="loginUsername">Guard ID / Username</label>
-        <input type="text" id="loginUsername" autocomplete="username" placeholder="e.g. FG-101 or guard name" required>
-      </div>
-      <div class="auth-field">
-        <label for="loginPassword">Password / PIN</label>
-        <input type="password" id="loginPassword" autocomplete="current-password" placeholder="Enter password or PIN" required>
+        <label for="loginMobileNumber">Registered Mobile Number</label>
+        <div class="auth-phone-row">
+          <span class="auth-phone-prefix">+91</span>
+          <input type="tel" id="loginMobileNumber" inputmode="numeric" autocomplete="tel-national" maxlength="15" placeholder="Enter 10-digit mobile number" required>
+        </div>
       </div>
       <label class="auth-remember">
         <input type="checkbox" id="loginRememberOffline" checked>
         <span>Keep me signed in for offline field use</span>
       </label>
-      <button type="submit" class="auth-submit-btn" id="authLoginSubmitBtn">
-        <i class="fa-solid fa-right-to-bracket"></i> Sign In to Map
+      <button type="submit" class="auth-submit-btn" id="authSendOtpBtn">
+        <i class="fa-solid fa-paper-plane"></i> Send OTP
       </button>
     </form>
 
-    <form class="auth-form" id="authRegisterForm" style="display:none;">
+    <form class="auth-form" id="authOtpForm" style="display:none;">
+      <div class="auth-otp-target" id="authOtpSentTo">OTP sent to mobile</div>
       <div class="auth-field">
-        <label for="regFullName">Full Name</label>
-        <input type="text" id="regFullName" autocomplete="name" placeholder="e.g. Rajesh Deshmukh" required>
+        <label for="loginOtpInput">Enter 6-Digit OTP</label>
+        <input type="text" id="loginOtpInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="Enter 6-digit OTP" required>
       </div>
-      <div class="auth-field">
-        <label for="regUsername">Guard ID / Username</label>
-        <input type="text" id="regUsername" autocomplete="username" placeholder="e.g. FG-101" required>
-      </div>
-      <div class="auth-field">
-        <label for="regDesignation">Beat / Range / Designation</label>
-        <input type="text" id="regDesignation" placeholder="e.g. Forest Guard - Ballarsha">
-      </div>
-      <div class="auth-field">
-        <label for="regPassword">Password / PIN (min 4 chars)</label>
-        <input type="password" id="regPassword" autocomplete="new-password" placeholder="Create password or PIN" minlength="4" required>
-      </div>
-      <div class="auth-field">
-        <label for="regConfirmPassword">Confirm Password / PIN</label>
-        <input type="password" id="regConfirmPassword" autocomplete="new-password" placeholder="Re-enter password or PIN" minlength="4" required>
-      </div>
-      <label class="auth-remember">
-        <input type="checkbox" id="regRememberOffline" checked>
-        <span>Save credentials on this device for offline login</span>
-      </label>
-      <button type="submit" class="auth-submit-btn" id="authRegisterSubmitBtn">
-        <i class="fa-solid fa-user-plus"></i> Create Guard Profile &amp; Enter
+      <button type="submit" class="auth-submit-btn" id="authVerifyOtpBtn">
+        <i class="fa-solid fa-circle-check"></i> Verify OTP &amp; Login
       </button>
+      <div class="auth-otp-links">
+        <button type="button" class="auth-link-btn" id="authResendOtpBtn">Resend OTP</button>
+        <button type="button" class="auth-link-btn" id="authChangeNumberBtn">Change Mobile Number</button>
+      </div>
     </form>
   </div>
 </div>
