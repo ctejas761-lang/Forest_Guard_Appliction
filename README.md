@@ -2,11 +2,13 @@
 
 ## Project layout
 
-- `index_2.html` - page markup
+- `index.html` - page markup
 - `css/style.css` - page styles
 - `js/app.js` - map, live GPS accuracy report, and interface behavior
 - `js/auth.js` - authorized mobile number + OTP login (online & offline session)
 - `js/pwa.js` - service worker registration and install-first mobile prompt
+- `api/` - Vercel serverless functions for datasheet mobile OTP auth and GeoJSON
+- `vercel.json` - Vercel routing, datasheet protection, and cache headers
 - `User login datasheet/` - authorized mobile number sheet(s) (`.csv`, `.xlsx`, or `.json`) synced to `data/users_auth.db`
 - `js/legacy-app.js` - preserved, unused earlier script
 - `python/server.py` - Python HTTP server and GeoJSON API

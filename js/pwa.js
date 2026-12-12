@@ -2,7 +2,6 @@ window.offlineSupportReady = Promise.resolve(false);
 
 (function() {
   var deferredInstallPrompt = null;
-  var DISMISS_KEY = 'cc_install_prompt_dismissed_at';
 
   function isStandaloneMode() {
     return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
@@ -11,38 +10,6 @@ window.offlineSupportReady = Promise.resolve(false);
 
   function isIOSDevice() {
     return /iphone|ipad|ipod/i.test(window.navigator.userAgent || '');
-  }
-
-  function isMobileDevice() {
-    return /android|iphone|ipad|ipod|mobile/i.test(window.navigator.userAgent || '') ||
-      (window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
-  }
-
-  function hasInstallQueryParam() {
-    try {
-      var params = new URLSearchParams(window.location.search);
-      return params.get('install') === '1' || params.get('share') === '1';
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function wasRecentlyDismissed() {
-    if (hasInstallQueryParam()) return false;
-    try {
-      var raw = localStorage.getItem(DISMISS_KEY);
-      if (!raw) return false;
-      var ageMs = Date.now() - parseInt(raw, 10);
-      return ageMs < 12 * 60 * 60 * 1000; // 12 hours
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function markDismissed() {
-    try {
-      localStorage.setItem(DISMISS_KEY, String(Date.now()));
-    } catch (e) { /* ignore */ }
   }
 
   function sendSwMessage(payload) {
@@ -72,11 +39,7 @@ window.offlineSupportReady = Promise.resolve(false);
   function updateHeaderInstallButton() {
     var btn = document.getElementById('headerInstallBtn');
     if (!btn) return;
-    if (isStandaloneMode()) {
-      btn.style.display = 'none';
-      return;
-    }
-    btn.style.display = 'inline-flex';
+    btn.style.display = isStandaloneMode() ? 'none' : 'inline-flex';
   }
 
   function updateInstallPromptUI() {
@@ -84,59 +47,55 @@ window.offlineSupportReady = Promise.resolve(false);
     var actionBtn = document.getElementById('pwaInstallNowBtn');
     var hintEl = document.getElementById('pwaInstallHint');
     var iosSteps = document.getElementById('pwaIosSteps');
+    var manualSteps = document.getElementById('pwaManualSteps');
     if (!modal || !actionBtn || !hintEl || !iosSteps) return;
 
     if (isStandaloneMode()) {
       modal.classList.remove('open');
       updateHeaderInstallButton();
+      if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
+        window.chandaAuth.setDeferredForInstall(false);
+      }
       return;
     }
 
     iosSteps.style.display = 'none';
+    if (manualSteps) manualSteps.style.display = 'none';
     actionBtn.style.display = 'inline-flex';
 
     if (!window.isSecureContext) {
-      hintEl.textContent = 'Mobile installation and offline mode require HTTPS (or localhost). You can still use the app online in your browser.';
-      actionBtn.innerHTML = '<i class="fa-solid fa-circle-info"></i> How to Install';
-      return;
-    }
-
-    if (deferredInstallPrompt) {
-      hintEl.textContent = 'Install Central Chanda Forest App on your mobile home screen for one-tap launch and full offline access.';
-      actionBtn.innerHTML = '<i class="fa-solid fa-download"></i> Install App Now';
-      return;
-    }
-
-    if (isIOSDevice()) {
-      hintEl.textContent = 'Add this app to your iPhone/iPad Home Screen for full-screen GPS and offline boundary maps.';
-      iosSteps.style.display = 'block';
+      hintEl.textContent = 'Mobile app installation requires HTTPS. Open the HTTPS link to install this app.';
       actionBtn.style.display = 'none';
       return;
     }
 
-    hintEl.textContent = 'Install this app on your phone for offline boundary maps and live GPS accuracy reports.';
-    actionBtn.innerHTML = '<i class="fa-solid fa-mobile-screen-button"></i> Install App';
+    if (deferredInstallPrompt) {
+      hintEl.textContent = 'Install Central Chanda Forest App on your device to continue to Authorized Mobile OTP Login.';
+      actionBtn.innerHTML = '<i class="fa-solid fa-download"></i> Install App';
+      return;
+    }
+
+    if (isIOSDevice()) {
+      hintEl.textContent = 'Install this app on your iPhone/iPad, then open it from your Home Screen to login.';
+      iosSteps.style.display = 'flex';
+      actionBtn.style.display = 'none';
+      return;
+    }
+
+    hintEl.textContent = 'Install Central Chanda Forest App on your phone. After installing, open the app from your Home Screen to login.';
+    actionBtn.innerHTML = '<i class="fa-solid fa-download"></i> Install App';
+    if (manualSteps) manualSteps.style.display = 'flex';
   }
 
-  function showInstallPrompt(force) {
+  function showInstallOnlyScreen() {
     var modal = document.getElementById('pwaInstallBanner');
     if (!modal || isStandaloneMode()) return false;
-    if (!force && wasRecentlyDismissed()) return false;
     updateInstallPromptUI();
     modal.classList.add('open');
     if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
       window.chandaAuth.setDeferredForInstall(true);
     }
     return true;
-  }
-
-  function hideInstallPrompt(remember) {
-    var modal = document.getElementById('pwaInstallBanner');
-    if (modal) modal.classList.remove('open');
-    if (remember) markDismissed();
-    if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
-      window.chandaAuth.setDeferredForInstall(false);
-    }
   }
 
   async function triggerInstall() {
@@ -147,9 +106,8 @@ window.offlineSupportReady = Promise.resolve(false);
         deferredInstallPrompt = null;
         updateInstallPromptUI();
         if (choice && choice.outcome === 'accepted') {
-          hideInstallPrompt(true);
           if (typeof showToast === 'function') {
-            showToast('App installation started!', 'success', 3500);
+            showToast('Installing app... Open it from your Home Screen to login.', 'success', 4500);
           }
           return true;
         }
@@ -160,18 +118,12 @@ window.offlineSupportReady = Promise.resolve(false);
     }
 
     updateInstallPromptUI();
-    var modal = document.getElementById('pwaInstallBanner');
-    var iosSteps = document.getElementById('pwaIosSteps');
-    var hintEl = document.getElementById('pwaInstallHint');
-    if (modal) modal.classList.add('open');
-    if (!window.isSecureContext) {
-      if (typeof showToast === 'function') {
-        showToast('Open this link over HTTPS to install as a mobile app.', 'info', 4500);
-      }
-    } else if (isIOSDevice() && iosSteps) {
-      iosSteps.style.display = 'block';
-    } else if (hintEl) {
-      hintEl.textContent = 'Tap your browser menu (⋮) and choose "Install app" or "Add to Home screen".';
+    var manualSteps = document.getElementById('pwaManualSteps');
+    if (!isIOSDevice() && manualSteps) {
+      manualSteps.style.display = 'flex';
+    }
+    if (typeof showToast === 'function') {
+      showToast('Tap your browser menu (⋮) and choose "Install app" or "Add to Home screen".', 'info', 4500);
     }
     return false;
   }
@@ -186,7 +138,7 @@ window.offlineSupportReady = Promise.resolve(false);
     var shareUrl = getShareUrl();
     var shareData = {
       title: 'Central Chanda Forest Map',
-      text: 'Open this link to install the Central Chanda Forest Guard GIS app (works online & offline):',
+      text: 'Open this link to install the Central Chanda Forest Guard GIS app:',
       url: shareUrl
     };
     if (navigator.share) {
@@ -208,6 +160,7 @@ window.offlineSupportReady = Promise.resolve(false);
 
   if ('serviceWorker' in navigator) {
     window.offlineSupportReady = navigator.serviceWorker.register('./service-worker.js').then(function(registration) {
+      try { registration.update(); } catch (e) { /* ignore */ }
       if (registration.active) return true;
       var worker = registration.installing || registration.waiting;
       if (!worker) return navigator.serviceWorker.ready.then(function() { return true; });
@@ -230,18 +183,21 @@ window.offlineSupportReady = Promise.resolve(false);
     deferredInstallPrompt = event;
     updateHeaderInstallButton();
     updateInstallPromptUI();
-    // Directly ask user to install when they open the shared link
-    if (isMobileDevice() || hasInstallQueryParam()) {
-      showInstallPrompt(hasInstallQueryParam());
+    if (!isStandaloneMode()) {
+      showInstallOnlyScreen();
     }
   });
 
   window.addEventListener('appinstalled', function() {
     deferredInstallPrompt = null;
-    hideInstallPrompt(true);
     updateHeaderInstallButton();
+    var modal = document.getElementById('pwaInstallBanner');
+    if (modal) modal.classList.remove('open');
+    if (window.chandaAuth && typeof window.chandaAuth.markAppInstalled === 'function') {
+      window.chandaAuth.markAppInstalled();
+    }
     if (typeof showToast === 'function') {
-      showToast('App installed! Please login with your authorized mobile number.', 'success', 4000);
+      showToast('App installed! Login with your authorized mobile number.', 'success', 4000);
     }
   });
 
@@ -250,34 +206,29 @@ window.offlineSupportReady = Promise.resolve(false);
     updateInstallPromptUI();
 
     var installNowBtn = document.getElementById('pwaInstallNowBtn');
-    var installLaterBtn = document.getElementById('pwaInstallLaterBtn');
-    var installCloseBtn = document.getElementById('pwaInstallCloseBtn');
     var headerInstallBtn = document.getElementById('headerInstallBtn');
     var headerShareBtn = document.getElementById('headerShareBtn');
     var sidebarShareBtn = document.getElementById('sidebarShareBtn');
     var sidebarInstallBtn = document.getElementById('sidebarInstallBtn');
 
     if (installNowBtn) installNowBtn.addEventListener('click', triggerInstall);
-    if (installLaterBtn) installLaterBtn.addEventListener('click', function() { hideInstallPrompt(true); });
-    if (installCloseBtn) installCloseBtn.addEventListener('click', function() { hideInstallPrompt(true); });
-    if (headerInstallBtn) headerInstallBtn.addEventListener('click', function() { showInstallPrompt(true); });
-    if (sidebarInstallBtn) sidebarInstallBtn.addEventListener('click', function() { showInstallPrompt(true); });
+    if (headerInstallBtn) headerInstallBtn.addEventListener('click', showInstallOnlyScreen);
+    if (sidebarInstallBtn) sidebarInstallBtn.addEventListener('click', showInstallOnlyScreen);
     if (headerShareBtn) headerShareBtn.addEventListener('click', shareAppLink);
     if (sidebarShareBtn) sidebarShareBtn.addEventListener('click', shareAppLink);
 
-    // Show install prompt FIRST when user opens the shared link (if not already installed)
-    if (!isStandaloneMode() && (hasInstallQueryParam() || isMobileDevice())) {
-      var opened = showInstallPrompt(hasInstallQueryParam());
-      if (!opened && window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
-        window.chandaAuth.setDeferredForInstall(false);
-      }
+    // When opened via link in browser (not installed yet), ONLY show App Install option
+    if (!isStandaloneMode()) {
+      showInstallOnlyScreen();
+    } else if (window.chandaAuth && typeof window.chandaAuth.setDeferredForInstall === 'function') {
+      window.chandaAuth.setDeferredForInstall(false);
     }
   });
 
   window.chandaPWA = {
     isStandalone: isStandaloneMode,
     canDirectPrompt: function() { return Boolean(deferredInstallPrompt); },
-    showInstallPrompt: showInstallPrompt,
+    showInstallPrompt: showInstallOnlyScreen,
     triggerInstall: triggerInstall,
     shareAppLink: shareAppLink,
     getShareUrl: getShareUrl,

@@ -128,7 +128,6 @@ def _normalize_mobile(raw) -> str:
     text = str(raw).strip()
     if not text:
         return ""
-    # Handle Excel float representation like 9876543210.0 or 9.87654321e+09
     if re.fullmatch(r"\d+(\.\d+)?([eE][+-]?\d+)?", text):
         try:
             text = str(int(round(float(text))))
@@ -141,6 +140,10 @@ def _normalize_mobile(raw) -> str:
         digits = digits[1:]
     elif len(digits) > 10 and digits.startswith("91"):
         digits = digits[-10:]
+    if len(digits) > 12:
+        m = re.search(r"(?:\+?91[\s-]*)?([6-9]\d{9})\b", text)
+        if m:
+            return m.group(1)
     return digits
 
 
@@ -152,8 +155,36 @@ def _col_ref_to_index(cell_ref: str) -> int:
     return max(0, idx - 1)
 
 
+def _matrix_to_objects(rows_matrix: list[list[str]]) -> list[dict]:
+    if not rows_matrix:
+        return []
+    header_keywords = ("mobile", "phone", "contact", "whatsapp", "mob", "cell", "number", "mo_no", "ph_no", "name", "guard")
+    header_row_idx = -1
+    for r in range(min(len(rows_matrix), 10)):
+        joined = [re.sub(r"[^a-z0-9]+", "_", str(c or "").lower()) for c in rows_matrix[r]]
+        if any(any(k in cell for k in header_keywords) for cell in joined):
+            header_row_idx = r
+            break
+
+    if header_row_idx == -1:
+        return [{f"col_{idx}": val or "" for idx, val in enumerate(row)} for row in rows_matrix]
+
+    headers = [str(h or "").strip() for h in rows_matrix[header_row_idx]]
+    records = []
+    for raw_row in rows_matrix[header_row_idx + 1:]:
+        rec = {}
+        for i, header in enumerate(headers):
+            key = header or f"col_{i}"
+            rec[key] = raw_row[i] if i < len(raw_row) else ""
+        for i in range(len(headers), len(raw_row)):
+            if raw_row[i]:
+                rec[f"col_{i}"] = raw_row[i]
+        records.append(rec)
+    return records
+
+
 def _read_xlsx_rows(file_path: Path) -> list[dict]:
-    rows_matrix: list[list[str]] = []
+    all_records: list[dict] = []
     with zipfile.ZipFile(file_path, "r") as zf:
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in zf.namelist():
@@ -170,55 +201,50 @@ def _read_xlsx_rows(file_path: Path) -> list[dict]:
         if not sheet_names:
             return []
 
-        ws_root = ET.fromstring(zf.read(sheet_names[0]))
-        for row_el in ws_root.iter():
-            if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
-                continue
-            row_vals: dict[int, str] = {}
-            max_col = -1
-            for cell in row_el:
-                if not (cell.tag.endswith("}c") or cell.tag == "c"):
+        for sheet_name in sheet_names:
+            rows_matrix: list[list[str]] = []
+            ws_root = ET.fromstring(zf.read(sheet_name))
+            for row_el in ws_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
                     continue
-                ref = cell.attrib.get("r", "")
-                col_idx = _col_ref_to_index(ref) if ref else (max_col + 1)
-                max_col = max(max_col, col_idx)
-                cell_type = cell.attrib.get("t", "")
-                val_text = ""
+                row_vals: dict[int, str] = {}
+                max_col = -1
+                for cell in row_el:
+                    if not (cell.tag.endswith("}c") or cell.tag == "c"):
+                        continue
+                    ref = cell.attrib.get("r", "")
+                    col_idx = _col_ref_to_index(ref) if ref else (max_col + 1)
+                    max_col = max(max_col, col_idx)
+                    cell_type = cell.attrib.get("t", "")
+                    val_text = ""
 
-                if cell_type == "inlineStr":
-                    val_text = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}t") or t.tag == "t")
-                else:
-                    v_el = next((c for c in cell if c.tag.endswith("}v") or c.tag == "v"), None)
-                    raw_val = v_el.text if v_el is not None and v_el.text is not None else ""
-                    if cell_type == "s" and raw_val.isdigit():
-                        s_idx = int(raw_val)
-                        val_text = shared_strings[s_idx] if s_idx < len(shared_strings) else ""
+                    if cell_type == "inlineStr":
+                        val_text = "".join(t.text or "" for t in cell.iter() if t.tag.endswith("}t") or t.tag == "t")
                     else:
-                        val_text = raw_val
-                row_vals[col_idx] = str(val_text).strip()
+                        v_el = next((c for c in cell if c.tag.endswith("}v") or c.tag == "v"), None)
+                        raw_val = v_el.text if v_el is not None and v_el.text is not None else ""
+                        if cell_type == "s" and raw_val.isdigit():
+                            s_idx = int(raw_val)
+                            val_text = shared_strings[s_idx] if s_idx < len(shared_strings) else ""
+                        else:
+                            val_text = raw_val
+                    row_vals[col_idx] = str(val_text).strip()
 
-            if row_vals:
-                row_list = [row_vals.get(i, "") for i in range(max_col + 1)]
-                if any(cell != "" for cell in row_list):
-                    rows_matrix.append(row_list)
-
-    if len(rows_matrix) < 2:
-        return []
-    headers = [str(h or "").strip() for h in rows_matrix[0]]
-    records = []
-    for raw_row in rows_matrix[1:]:
-        rec = {}
-        for i, header in enumerate(headers):
-            if header:
-                rec[header] = raw_row[i] if i < len(raw_row) else ""
-        records.append(rec)
-    return records
+                if row_vals:
+                    row_list = [row_vals.get(i, "") for i in range(max_col + 1)]
+                    if any(cell != "" for cell in row_list):
+                        rows_matrix.append(row_list)
+            all_records.extend(_matrix_to_objects(rows_matrix))
+    return all_records
 
 
 def _read_csv_rows(file_path: Path) -> list[dict]:
     with file_path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        return [dict(row) for row in reader]
+        sample = f.read(2048)
+        f.seek(0)
+        delimiter = "\t" if ("\t" in sample and "," not in sample) else (";" if (";" in sample and "," not in sample) else ",")
+        rows_matrix = [[cell.strip() for cell in row] for row in csv.reader(f, delimiter=delimiter) if any(cell.strip() for cell in row)]
+        return _matrix_to_objects(rows_matrix)
 
 
 def _read_json_rows(file_path: Path) -> list[dict]:
@@ -313,14 +339,14 @@ def sync_datasheet_to_db() -> int:
 
     parsed_users: dict[str, dict] = {}
     sheet_files = sorted(
-        (p for p in DATASHEET_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".xlsx", ".json"}),
+        (p for p in DATASHEET_DIR.rglob("*") if p.is_file() and p.suffix.lower() in {".csv", ".tsv", ".txt", ".xlsx", ".json"}),
         key=lambda p: p.name.lower(),
     )
 
     for sheet_path in sheet_files:
         try:
             ext = sheet_path.suffix.lower()
-            if ext == ".csv":
+            if ext in {".csv", ".tsv", ".txt"}:
                 rows = _read_csv_rows(sheet_path)
             elif ext == ".xlsx":
                 rows = _read_xlsx_rows(sheet_path)
@@ -332,8 +358,14 @@ def sync_datasheet_to_db() -> int:
 
         for raw_row in rows:
             norm_row = {re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_"): str(v or "").strip() for k, v in raw_row.items() if k is not None}
-            raw_mobile = _extract_field(norm_row, ("mobile", "mobile_number", "mobile_no", "phone", "phone_number", "contact", "whatsapp", "mob", "cell", "number"))
+            raw_mobile = _extract_field(norm_row, ("mobile", "mobile_number", "mobile_no", "phone", "phone_number", "contact", "whatsapp", "mob", "mo_no", "ph_no", "cell", "number"))
             mobile = _normalize_mobile(raw_mobile)
+            if len(mobile) < 10:
+                for val in norm_row.values():
+                    cand = _normalize_mobile(val)
+                    if re.fullmatch(r"[6-9]\d{9}", cand):
+                        mobile = cand
+                        break
             if len(mobile) < 10:
                 continue
 
@@ -439,7 +471,25 @@ def _deliver_otp_sms(mobile: str, otp: str, user: dict) -> tuple[str, str | None
             },
             method="POST",
         )
-        with urlopen(req, timeout=8) as resp:
+        with urlopen(req, timeout=15) as resp:
+            if resp.status < 300:
+                return "sms", None
+
+    if provider == "msg91" and os.environ.get("MSG91_AUTH_KEY") and os.environ.get("MSG91_TEMPLATE_ID"):
+        req = UrlRequest(
+            "https://control.msg91.com/api/v5/otp",
+            data=json.dumps({
+                "template_id": os.environ["MSG91_TEMPLATE_ID"],
+                "mobile": mobile if mobile.startswith("91") else f"91{mobile}",
+                "otp": otp,
+            }).encode("utf-8"),
+            headers={
+                "authkey": os.environ["MSG91_AUTH_KEY"],
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=15) as resp:
             if resp.status < 300:
                 return "sms", None
 
@@ -456,7 +506,7 @@ def _deliver_otp_sms(mobile: str, otp: str, user: dict) -> tuple[str, str | None
             headers={"Authorization": f"Basic {auth_b64}"},
             method="POST",
         )
-        with urlopen(req, timeout=8) as resp:
+        with urlopen(req, timeout=15) as resp:
             if resp.status < 300:
                 return "sms", None
 
@@ -467,7 +517,7 @@ def _deliver_otp_sms(mobile: str, otp: str, user: dict) -> tuple[str, str | None
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urlopen(req, timeout=8) as resp:
+        with urlopen(req, timeout=15) as resp:
             if resp.status < 300:
                 return "sms", None
 
@@ -511,7 +561,7 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            self.path = "/index_2.html"
+            self.path = "/index.html"
             return super().do_GET()
 
         if parsed.path == "/api/geojson":
@@ -553,6 +603,13 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
 
         user = _find_authorized_user(mobile)
         if not user:
+            with DB_LOCK:
+                with _get_db_connection() as conn:
+                    total_rows = conn.execute("SELECT COUNT(*) FROM authorized_users").fetchone()[0]
+            if total_rows == 0:
+                return self._send_json(500, {
+                    "error": "No mobile numbers were found in User login datasheet. Add a .csv or .xlsx sheet with a Mobile column inside \"User login datasheet/\"."
+                })
             return self._send_json(403, {
                 "error": "This mobile number is not in the authorized User Login Datasheet. Only permitted mobile numbers can login."
             })
@@ -717,7 +774,7 @@ class ApiRequestHandler(SimpleHTTPRequestHandler):
 
     def translate_path(self, path):
         if path == "/":
-            return str(ROOT_DIR / "index_2.html")
+            return str(ROOT_DIR / "index.html")
         return super().translate_path(path)
 
 

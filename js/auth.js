@@ -4,7 +4,9 @@
   var authListeners = [];
   var currentSession = null;
   var deferredForInstall = false;
+  var appInstalledInTab = false;
   var pendingMobile = '';
+  var pendingOtpToken = '';
   var resendCooldownTimer = null;
   var resendSecondsLeft = 0;
 
@@ -89,8 +91,11 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
-      }, 8000);
+      }, 25000);
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error('The authentication server took too long to respond. Check your connection and try again.');
+      }
       throw new Error('Unable to reach authentication server. Check your connection and try again.');
     }
 
@@ -161,9 +166,14 @@
     var headerUserName = document.getElementById('headerUserName');
     var sidebarUserInfo = document.getElementById('sidebarUserInfo');
     var user = currentSession ? currentSession.user : null;
+    var inStandalone = (window.chandaPWA && typeof window.chandaPWA.isStandalone === 'function')
+      ? window.chandaPWA.isStandalone()
+      : ((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true);
 
     if (overlay) {
-      var shouldShowLogin = !user && !deferredForInstall && !isInstallBannerOpen();
+      // Only show login screen once installed (standalone mode or right after appinstalled), never over browser install screen
+      var canShowAuth = inStandalone || appInstalledInTab;
+      var shouldShowLogin = canShowAuth && !user && !deferredForInstall && !isInstallBannerOpen();
       overlay.classList.toggle('open', shouldShowLogin);
     }
 
@@ -198,6 +208,7 @@
 
     var res = await postAuthJson('/api/auth/send-otp', { mobile: mobile });
     pendingMobile = res.mobile || mobile;
+    pendingOtpToken = res.otpToken || '';
 
     var sentLabel = document.getElementById('authOtpSentTo');
     if (sentLabel) {
@@ -237,7 +248,8 @@
 
     var res = await postAuthJson('/api/auth/verify-otp', {
       mobile: pendingMobile,
-      otp: otp
+      otp: otp,
+      otpToken: pendingOtpToken
     });
 
     if (!res || !res.user || !res.token) {
@@ -393,6 +405,11 @@
     getSession: function() { return currentSession; },
     setDeferredForInstall: function(isDeferred) {
       deferredForInstall = Boolean(isDeferred);
+      renderAuthUI();
+    },
+    markAppInstalled: function() {
+      appInstalledInTab = true;
+      deferredForInstall = false;
       renderAuthUI();
     },
     logout: function() { clearSession(); setStep('mobile'); renderAuthUI(); },

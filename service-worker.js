@@ -1,13 +1,13 @@
 const CACHE_PREFIX = 'central-chanda-';
-const SHELL_CACHE = CACHE_PREFIX + 'shell-v3';
-const DATA_CACHE = CACHE_PREFIX + 'boundaries-v3';
-const VENDOR_CACHE = CACHE_PREFIX + 'vendor-v3';
+const SHELL_CACHE = CACHE_PREFIX + 'shell-v5';
+const DATA_CACHE = CACHE_PREFIX + 'boundaries-v4';
+const VENDOR_CACHE = CACHE_PREFIX + 'vendor-v4';
 const TILE_CACHE = CACHE_PREFIX + 'tiles-v1';
 const CACHE_NAMES = [SHELL_CACHE, DATA_CACHE, VENDOR_CACHE, TILE_CACHE];
 const MAX_TILE_CACHE_ENTRIES = 650;
 
 const APP_BASE = new URL(self.registration.scope);
-const INDEX_URL = new URL('index_2.html', APP_BASE);
+const INDEX_URL = new URL('index.html', APP_BASE);
 
 const BOUNDARY_FILES = [
   'data/boundaries/Division_outer.geojson',
@@ -19,7 +19,7 @@ const BOUNDARY_FILES = [
 ];
 
 const SHELL_FILES = [
-  'index_2.html',
+  'index.html',
   'manifest.webmanifest',
   'css/style.css',
   'js/app.js',
@@ -278,7 +278,6 @@ self.addEventListener('fetch', event => {
         const cache = await caches.open(TILE_CACHE);
         const cached = await cache.match(request, { ignoreVary: true }) || await cache.match(url.href);
         if (cached) {
-          // Refresh stale tile quietly when online
           event.waitUntil((async () => {
             try {
               const fresh = await fetchWithTimeout(request, 5000);
@@ -307,13 +306,13 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Navigation requests (ignore query string variations like ?install=1 when offline)
+  // Navigation requests: network-first so deployed HTML updates are always picked up immediately
   if (request.mode === 'navigate') {
     event.respondWith((async () => {
       const cache = await caches.open(SHELL_CACHE);
       const cached = await cache.match(INDEX_URL) || await cache.match(request, { ignoreSearch: true });
       try {
-        const response = await fetchWithTimeout(request, cached ? 3000 : 8000);
+        const response = await fetchWithTimeout(new Request(request, { cache: 'no-cache' }), cached ? 3500 : 8000);
         if (response.ok) await cache.put(INDEX_URL, response.clone());
         return response;
       } catch (error) {
@@ -349,19 +348,22 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Same-origin shell assets
+  // Same-origin shell assets (HTML, JS, CSS, manifest): network-first so versions never mismatch
+  const isCodeOrManifest = /\.(html?|js|css|webmanifest)$/i.test(url.pathname);
   event.respondWith((async () => {
     const cache = await caches.open(SHELL_CACHE);
     const cached = await cache.match(request, { ignoreSearch: true });
-    if (cached) {
-      event.waitUntil((async () => {
-        try {
-          const fresh = await fetchWithTimeout(request, 4000);
-          if (fresh && fresh.ok) await cache.put(request, fresh);
-        } catch (e) { /* offline */ }
-      })());
-      return cached;
+    if (isCodeOrManifest) {
+      try {
+        const fresh = await fetchWithTimeout(new Request(request, { cache: 'no-cache' }), cached ? 3500 : 8000);
+        if (fresh && fresh.ok) await cache.put(request, fresh.clone());
+        return fresh;
+      } catch (err) {
+        if (cached) return cached;
+        throw err;
+      }
     }
+    if (cached) return cached;
     const response = await fetch(request);
     if (response.ok) await cache.put(request, response.clone());
     return response;

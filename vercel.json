@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/", "destination": "/index.html" },
+    { "source": "/User%20login%20datasheet/:path*", "destination": "/404" },
+    { "source": "/User login datasheet/:path*", "destination": "/404" },
+    { "source": "/data/users_auth.db", "destination": "/404" },
+    { "source": "/data/.auth_secret", "destination": "/404" }
+  ],
+  "functions": {
+    "api/auth/*.js": {
+      "includeFiles": "User*/**",
+      "maxDuration": 30
+    },
+    "api/geojson.js": {
+      "includeFiles": "data/boundaries/**"
+    }
+  },
+  "headers": [
+    {
+      "source": "/service-worker.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/index.html",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
+      ]
+    }
+  ]
+}
